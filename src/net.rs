@@ -31,6 +31,9 @@ pub struct NetPlayerInfo {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ClientMsg {
+    CheckAccount {
+        name: String,
+    },
     Join {
         name: String,
         #[serde(default)]
@@ -46,6 +49,11 @@ pub enum ClientMsg {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ServerMsg {
+    AccountStatus {
+        name: String,
+        exists: bool,
+        has_password: bool,
+    },
     Welcome {
         your_id: u32,
         spawn_pos: [f32; 3],
@@ -72,6 +80,7 @@ pub enum ServerMsg {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub enum NetEvent {
+    AccountStatus { name: String, exists: bool, has_password: bool },
     Connected { your_id: u32, spawn_pos: [f32; 3], registered_new: bool },
     JoinRejected(String),
     Snapshot(Vec<NetPlayerInfo>),
@@ -137,6 +146,12 @@ impl PlayerRegistry {
         if let Ok(json) = serde_json::to_string_pretty(&list) {
             let _ = fs::write(path, json);
         }
+    }
+
+    fn check_account(&self, clean_name: &str) -> Option<bool> {
+        self.players
+            .get(&clean_name.to_lowercase())
+            .map(|entry| !entry.password_hash.is_empty())
     }
 
     /// Returns `(is_new_registration, saved_kills, saved_deaths)` or an error message.
@@ -241,6 +256,23 @@ impl NetServer {
                                 continue;
                             };
                             match msg {
+                                ClientMsg::CheckAccount { name } => {
+                                    let clean_name: String = if name.trim().is_empty() {
+                                        "Oyuncu".to_string()
+                                    } else {
+                                        name.trim().chars().take(20).collect()
+                                    };
+                                    let status = registry.check_account(&clean_name);
+                                    send_server_msg(
+                                        &socket,
+                                        src,
+                                        &ServerMsg::AccountStatus {
+                                            name: clean_name,
+                                            exists: status.is_some(),
+                                            has_password: status.unwrap_or(false),
+                                        },
+                                    );
+                                }
                                 ClientMsg::Join { name, password } => {
                                     let clean_name: String = if name.trim().is_empty() {
                                         format!("Oyuncu_{next_id}")
@@ -549,6 +581,8 @@ pub struct NetClient {
     pub local_id: Option<u32>,
     pub local_name: String,
     pub local_password: String,
+    pub account_checked: bool,
+    pub join_requested: bool,
     pub rejected: bool,
     pub players: Vec<NetPlayerInfo>,
     last_state_send: Instant,
@@ -556,7 +590,7 @@ pub struct NetClient {
 }
 
 impl NetClient {
-    pub fn connect(server_addr: &str, player_name: &str, password: &str) -> Result<Self, String> {
+    fn open_socket(server_addr: &str) -> Result<UdpSocket, String> {
         let socket = UdpSocket::bind("0.0.0.0:0")
             .map_err(|e| format!("UDP istemci soketi açılamadı: {e}"))?;
         socket
@@ -565,13 +599,19 @@ impl NetClient {
         socket
             .set_nonblocking(true)
             .map_err(|e| format!("Nonblocking ayarlanamadı: {e}"))?;
+        Ok(socket)
+    }
 
+    pub fn connect(server_addr: &str, player_name: &str, password: &str) -> Result<Self, String> {
+        let socket = Self::open_socket(server_addr)?;
         let client = Self {
             socket,
             server_addr: server_addr.to_string(),
             local_id: None,
             local_name: player_name.trim().to_string(),
             local_password: password.trim().to_string(),
+            account_checked: true,
+            join_requested: true,
             rejected: false,
             players: Vec::new(),
             last_state_send: Instant::now() - Duration::from_secs(1),
@@ -582,6 +622,40 @@ impl NetClient {
             password: client.local_password.clone(),
         });
         Ok(client)
+    }
+
+    /// Connects to the server and asks whether `player_name` is already registered before joining.
+    pub fn connect_probe(server_addr: &str, player_name: &str) -> Result<Self, String> {
+        let socket = Self::open_socket(server_addr)?;
+        let client = Self {
+            socket,
+            server_addr: server_addr.to_string(),
+            local_id: None,
+            local_name: player_name.trim().to_string(),
+            local_password: String::new(),
+            account_checked: false,
+            join_requested: false,
+            rejected: false,
+            players: Vec::new(),
+            last_state_send: Instant::now() - Duration::from_secs(1),
+            last_join_retry: Instant::now(),
+        };
+        client.send(&ClientMsg::CheckAccount {
+            name: client.local_name.clone(),
+        });
+        Ok(client)
+    }
+
+    pub fn submit_join(&mut self, player_name: &str, password: &str) {
+        self.local_name = player_name.trim().to_string();
+        self.local_password = password.trim().to_string();
+        self.join_requested = true;
+        self.rejected = false;
+        self.last_join_retry = Instant::now();
+        self.send(&ClientMsg::Join {
+            name: self.local_name.clone(),
+            password: self.local_password.clone(),
+        });
     }
 
     fn send(&self, msg: &ClientMsg) {
@@ -595,6 +669,15 @@ impl NetClient {
             return;
         }
         let now = Instant::now();
+        if !self.join_requested {
+            if !self.account_checked && now.duration_since(self.last_join_retry) >= Duration::from_millis(500) {
+                self.last_join_retry = now;
+                self.send(&ClientMsg::CheckAccount {
+                    name: self.local_name.clone(),
+                });
+            }
+            return;
+        }
         if self.local_id.is_none() && now.duration_since(self.last_join_retry) >= Duration::from_millis(500) {
             self.last_join_retry = now;
             self.send(&ClientMsg::Join {
@@ -674,6 +757,20 @@ impl NetClient {
                         continue;
                     };
                     match msg {
+                        ServerMsg::AccountStatus {
+                            name,
+                            exists,
+                            has_password,
+                        } => {
+                            if !self.account_checked {
+                                self.account_checked = true;
+                                events.push(NetEvent::AccountStatus {
+                                    name,
+                                    exists,
+                                    has_password,
+                                });
+                            }
+                        }
                         ServerMsg::Welcome {
                             your_id,
                             spawn_pos,
@@ -910,5 +1007,65 @@ mod tests {
         server.stop();
         assert!(temp_path.exists(), "Registry JSON file should be persisted");
         let _ = fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn probe_account_status_before_register_and_login() {
+        let port = 17791;
+        let mut server = NetServer::start_ephemeral(port).expect("Server start");
+        let addr = format!("127.0.0.1:{port}");
+
+        // 1. Probe unregistered user -> exists: false
+        let mut c1 = NetClient::connect_probe(&addr, "YeniOyuncu").expect("Probe 1");
+        let mut exists_first = None;
+        for _ in 0..40 {
+            for ev in c1.poll() {
+                if let NetEvent::AccountStatus { exists, .. } = ev {
+                    exists_first = Some(exists);
+                }
+            }
+            if exists_first.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(exists_first, Some(false));
+
+        // 2. Submit registration join
+        c1.submit_join("YeniOyuncu", "sifre123");
+        let mut connected = false;
+        for _ in 0..40 {
+            for ev in c1.poll() {
+                if let NetEvent::Connected { registered_new, .. } = ev {
+                    assert!(registered_new);
+                    connected = true;
+                }
+            }
+            if connected {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(connected);
+        drop(c1);
+        thread::sleep(Duration::from_millis(40));
+
+        // 3. Probe again -> exists: true, has_password: true
+        let mut c2 = NetClient::connect_probe(&addr, "YeniOyuncu").expect("Probe 2");
+        let mut status_second = None;
+        for _ in 0..40 {
+            for ev in c2.poll() {
+                if let NetEvent::AccountStatus { exists, has_password, .. } = ev {
+                    status_second = Some((exists, has_password));
+                }
+            }
+            if status_second.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(status_second, Some((true, true)));
+        drop(c2);
+        server.stop();
     }
 }
