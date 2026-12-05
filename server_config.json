@@ -1,0 +1,8 @@
+{
+  "server_name": "KORA İstanbul Sunucusu",
+  "require_password": true,
+  "public_in_list": true,
+  "max_players": 16,
+  "map_name": "istanbul",
+  "port": 7777
+}

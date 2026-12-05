@@ -12,6 +12,46 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_PORT: u16 = 7777;
 pub const DEFAULT_REGISTRY_PATH: &str = "players.json";
+pub const DEFAULT_SERVER_CONFIG_PATH: &str = "server_config.json";
+pub const PROTOCOL_VERSION: u32 = 2;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServerConfig {
+    pub server_name: String,
+    pub require_password: bool,
+    pub public_in_list: bool,
+    pub max_players: usize,
+    pub map_name: String,
+    pub port: u16,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            server_name: "KORA İstanbul Sunucusu".to_string(),
+            require_password: true,
+            public_in_list: true,
+            max_players: 16,
+            map_name: "istanbul".to_string(),
+            port: DEFAULT_PORT,
+        }
+    }
+}
+
+impl ServerConfig {
+    pub fn load_or_create(path: &str) -> Self {
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Ok(cfg) = serde_json::from_str::<ServerConfig>(&text) {
+                return cfg;
+            }
+        }
+        let cfg = Self::default();
+        if let Ok(json) = serde_json::to_string_pretty(&cfg) {
+            let _ = fs::write(path, json);
+        }
+        cfg
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NetPlayerInfo {
@@ -31,13 +71,18 @@ pub struct NetPlayerInfo {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ClientMsg {
+    Ping,
     CheckAccount {
         name: String,
+        #[serde(default)]
+        client_version: u32,
     },
     Join {
         name: String,
         #[serde(default)]
         password: String,
+        #[serde(default)]
+        client_version: u32,
     },
     State { pos: [f32; 3], yaw: f32, pitch: f32, weapon_idx: u8, anim: String },
     Shoot { origin: [f32; 3], dir: [f32; 3], weapon_idx: u8 },
@@ -49,16 +94,31 @@ pub enum ClientMsg {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ServerMsg {
+    Pong {
+        server_name: String,
+        map_name: String,
+        player_count: usize,
+        max_players: usize,
+        require_password: bool,
+        public_in_list: bool,
+        protocol_version: u32,
+    },
     AccountStatus {
         name: String,
         exists: bool,
         has_password: bool,
+        #[serde(default = "default_true")]
+        require_password: bool,
     },
     Welcome {
         your_id: u32,
         spawn_pos: [f32; 3],
         #[serde(default)]
         registered_new: bool,
+        #[serde(default)]
+        map_name: String,
+        #[serde(default)]
+        server_name: String,
     },
     JoinRejected {
         reason: String,
@@ -80,12 +140,13 @@ pub enum ServerMsg {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub enum NetEvent {
-    AccountStatus { name: String, exists: bool, has_password: bool },
-    Connected { your_id: u32, spawn_pos: [f32; 3], registered_new: bool },
+    AccountStatus { name: String, exists: bool, has_password: bool, require_password: bool },
+    Connected { your_id: u32, spawn_pos: [f32; 3], registered_new: bool, map_name: String, server_name: String },
     JoinRejected(String),
     Snapshot(Vec<NetPlayerInfo>),
     RemoteShot { shooter_id: u32, origin: [f32; 3], dir: [f32; 3], weapon_idx: u8 },
     LocalDamaged { new_hp: f32, damage: f32, headshot: bool },
+    RemoteDamaged { target_id: u32, damage: f32, new_hp: f32, headshot: bool },
     KillFeed { text: String, victim_is_local: bool },
     Chat { sender_name: String, text: String, system: bool },
     Notice(String),
@@ -195,6 +256,100 @@ impl PlayerRegistry {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerListEntry {
+    pub addr: String,
+    pub server_name: String,
+    pub map_name: String,
+    pub player_count: usize,
+    pub max_players: usize,
+    pub require_password: bool,
+    pub public_in_list: bool,
+    pub protocol_version: u32,
+    pub online: bool,
+}
+
+pub struct ServerListPinger {
+    socket: UdpSocket,
+    pending: HashMap<SocketAddr, String>,
+}
+
+impl ServerListPinger {
+    pub fn new() -> Result<Self, String> {
+        let socket = UdpSocket::bind("0.0.0.0:0")
+            .map_err(|e| format!("Pinger UDP hatası: {e}"))?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|e| format!("Pinger nonblocking hatası: {e}"))?;
+        Ok(Self {
+            socket,
+            pending: HashMap::new(),
+        })
+    }
+
+    pub fn ping_all(&mut self, addrs: &[String]) {
+        self.pending.clear();
+        let Ok(bytes) = serde_json::to_vec(&ClientMsg::Ping) else {
+            return;
+        };
+        for raw in addrs {
+            if let Ok(sock_addr) = raw.trim().parse::<SocketAddr>() {
+                self.pending.insert(sock_addr, raw.trim().to_string());
+                let _ = self.socket.send_to(&bytes, sock_addr);
+            } else if let Ok(mut resolved) = std::net::ToSocketAddrs::to_socket_addrs(raw.trim()) {
+                if let Some(sock_addr) = resolved.next() {
+                    self.pending.insert(sock_addr, raw.trim().to_string());
+                    let _ = self.socket.send_to(&bytes, sock_addr);
+                }
+            }
+        }
+    }
+
+    pub fn poll(&self) -> Vec<ServerListEntry> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match self.socket.recv_from(&mut buf) {
+                Ok((len, src)) => {
+                    if let Ok(ServerMsg::Pong {
+                        server_name,
+                        map_name,
+                        player_count,
+                        max_players,
+                        require_password,
+                        public_in_list,
+                        protocol_version,
+                    }) = serde_json::from_slice::<ServerMsg>(&buf[..len])
+                    {
+                        let addr = self
+                            .pending
+                            .get(&src)
+                            .cloned()
+                            .unwrap_or_else(|| src.to_string());
+                        out.push(ServerListEntry {
+                            addr,
+                            server_name,
+                            map_name,
+                            player_count,
+                            max_players,
+                            require_password,
+                            public_in_list,
+                            protocol_version,
+                            online: true,
+                        });
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        out
+    }
+}
+
 struct ServerPeer {
     id: u32,
     #[allow(dead_code)]
@@ -210,18 +365,27 @@ pub struct NetServer {
     handle: Option<JoinHandle<()>>,
 }
 
+#[allow(dead_code)]
 impl NetServer {
     pub fn start(port: u16) -> Result<Self, String> {
-        Self::start_with_registry(port, Some(PathBuf::from(DEFAULT_REGISTRY_PATH)))
+        let mut cfg = ServerConfig::load_or_create(DEFAULT_SERVER_CONFIG_PATH);
+        cfg.port = port;
+        Self::start_with_config(cfg, Some(PathBuf::from(DEFAULT_REGISTRY_PATH)))
+    }
+
+    pub fn start_with_config(cfg: ServerConfig, registry_path: Option<PathBuf>) -> Result<Self, String> {
+        Self::start_internal(cfg, registry_path)
     }
 
     #[allow(dead_code)]
     pub fn start_ephemeral(port: u16) -> Result<Self, String> {
-        Self::start_with_registry(port, None)
+        let mut cfg = ServerConfig::default();
+        cfg.port = port;
+        Self::start_internal(cfg, None)
     }
 
-    pub fn start_with_registry(port: u16, registry_path: Option<PathBuf>) -> Result<Self, String> {
-        let bind_addr = format!("0.0.0.0:{port}");
+    fn start_internal(cfg: ServerConfig, registry_path: Option<PathBuf>) -> Result<Self, String> {
+        let bind_addr = format!("0.0.0.0:{}", cfg.port);
         let socket = UdpSocket::bind(&bind_addr)
             .map_err(|e| format!("UDP sunucu başlatılamadı ({bind_addr}): {e}"))?;
         socket
@@ -256,7 +420,34 @@ impl NetServer {
                                 continue;
                             };
                             match msg {
-                                ClientMsg::CheckAccount { name } => {
+                                ClientMsg::Ping => {
+                                    send_server_msg(
+                                        &socket,
+                                        src,
+                                        &ServerMsg::Pong {
+                                            server_name: cfg.server_name.clone(),
+                                            map_name: cfg.map_name.clone(),
+                                            player_count: peers_by_addr.len(),
+                                            max_players: cfg.max_players,
+                                            require_password: cfg.require_password,
+                                            public_in_list: cfg.public_in_list,
+                                            protocol_version: PROTOCOL_VERSION,
+                                        },
+                                    );
+                                }
+                                ClientMsg::CheckAccount { name, client_version } => {
+                                    if client_version != PROTOCOL_VERSION {
+                                        send_server_msg(
+                                            &socket,
+                                            src,
+                                            &ServerMsg::JoinRejected {
+                                                reason: format!(
+                                                    "Eski veya uyumsuz oyun sürümü! (İstemci v{client_version}, Sunucu v{PROTOCOL_VERSION})"
+                                                ),
+                                            },
+                                        );
+                                        continue;
+                                    }
                                     let clean_name: String = if name.trim().is_empty() {
                                         "Oyuncu".to_string()
                                     } else {
@@ -270,15 +461,39 @@ impl NetServer {
                                             name: clean_name,
                                             exists: status.is_some(),
                                             has_password: status.unwrap_or(false),
+                                            require_password: cfg.require_password,
                                         },
                                     );
                                 }
-                                ClientMsg::Join { name, password } => {
+                                ClientMsg::Join { name, password, client_version } => {
+                                    if client_version != PROTOCOL_VERSION {
+                                        send_server_msg(
+                                            &socket,
+                                            src,
+                                            &ServerMsg::JoinRejected {
+                                                reason: format!(
+                                                    "Eski veya uyumsuz oyun sürümü! (İstemci v{client_version}, Sunucu v{PROTOCOL_VERSION})"
+                                                ),
+                                            },
+                                        );
+                                        continue;
+                                    }
                                     let clean_name: String = if name.trim().is_empty() {
                                         format!("Oyuncu_{next_id}")
                                     } else {
                                         name.trim().chars().take(20).collect()
                                     };
+
+                                    if !peers_by_addr.contains_key(&src) && peers_by_addr.len() >= cfg.max_players {
+                                        send_server_msg(
+                                            &socket,
+                                            src,
+                                            &ServerMsg::JoinRejected {
+                                                reason: format!("Sunucu dolu! ({}/{})", peers_by_addr.len(), cfg.max_players),
+                                            },
+                                        );
+                                        continue;
+                                    }
 
                                     // Prevent duplicate active sessions with the same name from another address
                                     let name_taken_online = peers_by_addr.iter().any(|(addr, p)| {
@@ -299,7 +514,17 @@ impl NetServer {
                                         existing.last_seen = Instant::now();
                                         (existing.id, existing.info.pos, false)
                                     } else {
-                                        match registry.authenticate_or_register(&clean_name, &password) {
+                                        let auth_res = if !cfg.require_password && password.trim().is_empty() {
+                                            let key = clean_name.to_lowercase();
+                                            if let Some(rec) = registry.players.get(&key) {
+                                                Ok((false, rec.kills, rec.deaths))
+                                            } else {
+                                                registry.authenticate_or_register(&clean_name, "")
+                                            }
+                                        } else {
+                                            registry.authenticate_or_register(&clean_name, &password)
+                                        };
+                                        match auth_res {
                                             Ok((is_new, saved_kills, saved_deaths)) => {
                                                 let id = next_id;
                                                 next_id += 1;
@@ -358,6 +583,8 @@ impl NetServer {
                                             your_id: pid,
                                             spawn_pos: sp,
                                             registered_new,
+                                            map_name: cfg.map_name.clone(),
+                                            server_name: cfg.server_name.clone(),
                                         },
                                     );
                                     broadcast_snapshot(&socket, &peers_by_addr);
@@ -620,6 +847,7 @@ impl NetClient {
         client.send(&ClientMsg::Join {
             name: client.local_name.clone(),
             password: client.local_password.clone(),
+            client_version: PROTOCOL_VERSION,
         });
         Ok(client)
     }
@@ -642,6 +870,7 @@ impl NetClient {
         };
         client.send(&ClientMsg::CheckAccount {
             name: client.local_name.clone(),
+            client_version: PROTOCOL_VERSION,
         });
         Ok(client)
     }
@@ -655,6 +884,7 @@ impl NetClient {
         self.send(&ClientMsg::Join {
             name: self.local_name.clone(),
             password: self.local_password.clone(),
+            client_version: PROTOCOL_VERSION,
         });
     }
 
@@ -674,6 +904,7 @@ impl NetClient {
                 self.last_join_retry = now;
                 self.send(&ClientMsg::CheckAccount {
                     name: self.local_name.clone(),
+                    client_version: PROTOCOL_VERSION,
                 });
             }
             return;
@@ -683,6 +914,7 @@ impl NetClient {
             self.send(&ClientMsg::Join {
                 name: self.local_name.clone(),
                 password: self.local_password.clone(),
+                client_version: PROTOCOL_VERSION,
             });
             return;
         }
@@ -761,6 +993,7 @@ impl NetClient {
                             name,
                             exists,
                             has_password,
+                            require_password,
                         } => {
                             if !self.account_checked {
                                 self.account_checked = true;
@@ -768,6 +1001,7 @@ impl NetClient {
                                     name,
                                     exists,
                                     has_password,
+                                    require_password,
                                 });
                             }
                         }
@@ -775,6 +1009,8 @@ impl NetClient {
                             your_id,
                             spawn_pos,
                             registered_new,
+                            map_name,
+                            server_name,
                         } => {
                             let first = self.local_id.is_none();
                             self.local_id = Some(your_id);
@@ -783,6 +1019,8 @@ impl NetClient {
                                     your_id,
                                     spawn_pos,
                                     registered_new,
+                                    map_name,
+                                    server_name,
                                 });
                             }
                         }
@@ -822,6 +1060,13 @@ impl NetClient {
                                     damage,
                                     headshot,
                                 });
+                            } else {
+                                events.push(NetEvent::RemoteDamaged {
+                                    target_id,
+                                    damage,
+                                    new_hp,
+                                    headshot,
+                                });
                             }
                         }
                         ServerMsg::Kill {
@@ -853,6 +1098,7 @@ impl NetClient {
                         ServerMsg::PlayerLeft { name, .. } => {
                             events.push(NetEvent::Notice(format!("{name} oyundan ayrıldı")));
                         }
+                        ServerMsg::Pong { .. } => {}
                     }
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,

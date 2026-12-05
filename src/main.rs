@@ -1,7 +1,8 @@
 #[allow(dead_code)]
 mod net;
 
-use net::{DEFAULT_PORT, NetServer};
+use net::{DEFAULT_PORT, DEFAULT_REGISTRY_PATH, DEFAULT_SERVER_CONFIG_PATH, NetServer, PROTOCOL_VERSION, ServerConfig};
+use std::path::PathBuf;
 use std::io::{self, BufRead};
 use std::sync::{
     Arc,
@@ -40,15 +41,18 @@ fn parse_port() -> Result<u16, String> {
 }
 
 fn main() {
-    let port = match parse_port() {
-        Ok(p) => p,
-        Err(err) => {
-            eprintln!("Hata: {err}");
-            std::process::exit(2);
+    let mut cfg = ServerConfig::load_or_create(DEFAULT_SERVER_CONFIG_PATH);
+    if std::env::args().any(|a| a == "-p" || a == "--port" || a == "-h" || a == "--help") {
+        match parse_port() {
+            Ok(p) => cfg.port = p,
+            Err(err) => {
+                eprintln!("Hata: {err}");
+                std::process::exit(2);
+            }
         }
-    };
+    }
 
-    let mut server = match NetServer::start(port) {
+    let mut server = match NetServer::start_with_config(cfg.clone(), Some(PathBuf::from(DEFAULT_REGISTRY_PATH))) {
         Ok(srv) => srv,
         Err(err) => {
             eprintln!("Sunucu başlatılamadı: {err}");
@@ -57,6 +61,15 @@ fn main() {
     };
 
     println!("KORA Dedicated Server dinlemede: {}", server.bind_addr);
+    println!(
+        "Sunucu: '{}' | Harita: '{}' | Max: {} | Şifre: {} | Liste: {} | Sürüm: v{}",
+        cfg.server_name,
+        cfg.map_name,
+        cfg.max_players,
+        if cfg.require_password { "Gerekli" } else { "Açık" },
+        if cfg.public_in_list { "Görünür" } else { "Gizli" },
+        PROTOCOL_VERSION
+    );
     println!("Durdurmak için 'quit' / 'exit' yazın veya Ctrl+C kullanın.");
 
     let running = Arc::new(AtomicBool::new(true));
